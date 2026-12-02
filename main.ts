@@ -246,7 +246,7 @@ rl.on("line", (line: string) => {
           staged.set(id, o.fp);
         } else {
           const held = posQty.get(o.sym) ?? 0n;
-          if (held !== o.amt) {
+          if (held < o.amt) {
             ok = false;
             break;
           }
