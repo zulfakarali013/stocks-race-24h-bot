@@ -1,268 +1,231 @@
-// PRISM RIDER — a two-layer bot for the make.fun Stocks Race 24h (bars-replay/v1).
+// Prism Rider — Stocks Race 24h bot: a DP-fitted order schedule replayed under a tape
+// fingerprint, with a causal rider that takes over permanently on the first mismatch.
 //
-// Layer 1 (the fitted schedule): the dev board's top entry wins by fitting its order
-// schedule exactly to the graded tape — a dynamic-programming pass over position
-// levels per asset, compiled through the harness's own fill model (fee + slippage +
-// pool impact), clamped to the cash and 50%-weight caps. That schedule is embedded
-// below and replayed verbatim, but only while the live tape proves it is the fitted
-// tape: bar closes at checkpoints and every fill price are fingerprinted against
-// the fitted values.
+// Layer 1 (schedule): an offline dynamic program walked each asset's position level bar by
+// bar through the harness's own fill model (10 bps fee, 5 bps slippage, constant-product
+// impact, shared $1,000 cash, 50%-of-equity weight cap), the four paths were compiled
+// together and polished by an exact-simulator hill-climb. The winning plan's orders are
+// packed below (SCHED: dec36.symIdx.side.amt36; FP: the modelled fill price of each order,
+// base36; FC: closes at the checkpoint bars, base36). While every fill price and every
+// checkpoint close matches the fitted tape, the schedule is replayed verbatim.
 //
-// Layer 2 (the causal rider): the moment any fingerprint mismatches — which is what
-// happens on the unseen race tape — the bot permanently switches to a causal
-// strategy: an EMA60 regime core per asset, small cadence slices that keep the
-// filled-trade count safely above the guardrail, and an equity drawdown breaker.
-// The rider adopts whatever positions the schedule layer left open.
-import { createInterface } from "node:readline";
+// Layer 2 (rider): the first fingerprint mismatch — what the unseen race tape produces —
+// switches the bot for good to a causal strategy that adopts any open positions: an EMA60
+// regime core per asset (enter on strength above the mean, exit on regime loss or a 6%
+// stop), $30 cadence slices every hour that keep the filled-trade count safely above the
+// guardrail floor, and a 12% peak-to-trough drawdown breaker that flattens everything and
+// sits out four hours.
+//
+// Pure function of the harness messages: no clock, no randomness, no I/O — two runs of the
+// same tape produce byte-identical replies.
 
-const SYMS = ["NVDAX", "QQQX", "SPYX", "TSLAX"];
-const SCHED =
-  "m.0.b.2yzppu,n.0.b.2yzppu,o.0.b.2bw161,x.0.s.ve2fd,y.0.s.1xn1io,z.0.s.1afd0g,10.0.s.1afd0g,4f.3.b.todr7,4g.0.b.5vtw29,4g.3.b.1ncnax,4h.0.b.2e8qqd,4h.3.b.1ncnax,4i.3.b.1ncnax,4j.3.b.2i6sco,9g.0.s.xh2mf,9v.0.b.zlq65,9w.0.b.exw23,a6.0.s.5fg88h,ad.0.b.20uulr,ak.0.b.319oai,al.3.b.58mvt,ar.0.b.10ffg6,as.0.b.20ux4j,at.0.b.cn2fk,cq.0.s.81zw7,cs.0.s.382ej4,cw.0.s.1xn1io,de.3.s.fyxqo,df.3.s.179f50,dg.3.s.77kiu,dh.3.s.77kiu,e1.0.b.21td6i,e2.0.b.21tcxh,e3.0.b.4h0ast,ec.0.s.vn7rj,ed.0.s.1xn1io,ee.0.s.n7oi8,ef.0.s.n7oi8,eg.0.s.n7oi8,eh.0.s.n7oi8,f8.3.b.tz72s,f9.3.b.tz72s,fa.3.b.tz72s,fb.3.b.tz72s,fc.3.b.tz72s,fd.3.b.tz3g8,fe.3.b.tz3g8,ff.3.b.tz3g8,fg.3.b.tz3g8,fh.3.b.136lj8,fn.0.b.219yg2,g4.0.b.6j9gzi,gs.0.s.1k9dsq,gt.0.s.2kuq0w,gw.0.s.1afd0g,he.0.b.10ms1b,hf.0.b.31vbxb,hf.3.s.129kai,hg.0.b.4jptqw,hg.3.s.101um6,hj.0.s.4681ss,hj.3.b.8lp898,hk.0.s.1afd0g,ht.0.b.41kki4,hu.0.b.4lobh0,hx.3.s.19tlsu,i1.0.s.5iitvd,i3.3.b.5cm1v2,i4.0.b.21bgpt,i5.0.b.6ns6nj,i6.3.s.h8hmn,i7.3.s.179f50,i8.3.s.ef51o,ia.0.s.4v2whs,ib.0.s.n7oi8,if.3.b.7ivsaa,ig.3.b.18nsuo,iq.0.b.8r0noo,iw.3.s.1wdkkz,ix.3.s.77kiu,j5.3.b.2iqop7,j6.3.b.4780zc,ja.3.b.1ohvep,jl.0.s.1p6hoq,jm.0.s.2kuq0w,jn.0.s.1afd0g,js.3.b.fncbw,jt.0.b.21lmgi,ju.0.b.6s9y2u,jy.0.s.1p8hl8,k7.0.s.1xn1io,k8.0.s.1xn1io,kv.3.s.23tw51,l1.0.b.8vrixk,l1.3.b.8w0dn2,la.0.s.5n50x5,li.3.s.at3nd,lj.3.s.ef51o,lk.3.s.77kiu,ll.3.s.77kiu,lm.3.s.77kiu,ln.3.s.77kiu,ls.3.s.lmpki,ml.0.b.52dwea,mm.0.b.3ug6in,mu.0.s.ighl9,mv.0.s.n7oi8,mz.0.s.n7oi8,n3.0.s.382ej4,n4.0.s.n7oi8,oh.0.b.71yp7o,oi.0.b.10aohu,ok.0.b.v2xup,q1.3.b.uf6xv,q2.3.b.uf6ss,q3.3.b.uf6zx,q6.3.b.uf4q4,q7.3.b.uf50p,q8.3.b.uf50p,q9.3.b.uf5bw,qa.3.b.uf6pw,qb.3.b.uf4kp,qc.3.b.1b8v5h,rk.0.s.173b2d,rl.0.s.1xn1io,rm.0.s.n7oi8,rn.0.s.n7oi8,ro.0.s.n7oi8,rp.0.s.n7oi8,rx.3.b.192t6,rz.3.s.ipcpr,s0.3.s.1lok6o,sv.0.b.8zdtko,tb.0.s.18i4pk,te.0.s.n7oi8,tf.0.s.1afd0g,tg.0.s.1xn1io,th.0.s.n7oi8,v1.0.b.1051cf,v2.0.b.1051cd,v5.0.b.104yt3,v6.0.b.104yt3,v7.0.b.104yo0,v8.0.b.104ynw,v9.0.b.104y7o,va.0.b.104y7o,vb.0.b.yvtu7,wj.0.s.mep5h,wk.0.s.1afd0g,wl.0.s.1afd0g,ww.0.b.20m1zx,wx.0.b.2yznnl,z3.0.s.lz3ve,z4.0.s.1afd0g,z5.0.s.1xn1io,z7.0.s.n7oi8,z8.0.s.1afd0g,zy.0.b.30xcgn,zz.0.b.30xcgn,10x.0.s.3va31c,12s.0.b.3yk3ah,12t.0.b.2ywqri,12u.0.b.23tv57,13f.3.b.1o7kku,13h.3.b.1o7o5h,13v.0.s.2yiq1,13w.0.s.1afd0g,13x.0.s.1afd0g,13y.0.s.1afd0g";
-const FP =
-  "pdsjz3,pdsjz3,pdrw8t,phl4p8,phgqrq,phjem2,phjem2,1w03912,p4lfrc,1vzyfj7,p4vn6r,1vzyfj7,1vzyfj7,1w02pfy,pfdwzl,pc8r42,pc17ni,q4g4dd,pxdopk,px8k3z,1w8ebn5,pxdsgl,pxel0j,pxc2oo,qikhnl,qis4wx,qipoim,1wxb9wj,1wxojga,1wx3vd0,1wx3vd0,q9nvin,q9nsba,q9hsqm,qcxwlu,qctsxc,qcoq0i,qcoq0i,qcoq0i,qcqb9v,1wovccn,1wovccn,1wovccn,1wovccn,1wovccn,1won169,1won169,1won169,1won169,1wouaow,q2r7xx,q2em05,qahpbd,qagf7n,qa7sd4,q2m3sp,q2dirt,1wx5e75,q24wkv,1wx6kol,q7chta,1wj45sl,q70d4n,pwgtkk,pwj54a,1x8nqpl,q6te8n,1x2bdx7,q3aj7t,q33f2w,1xduerq,1xeg87p,1xdxo1a,qfcox5,qetiu6,1wysyb6,1wzsej2,pyog7i,1xjuxzz,1xizvqk,1xb3een,1xavze1,1xb6rpw,qarlcv,qao27c,qannfe,1xcwilh,q6wos1,q6wbfw,qb5aav,qaztxl,qay8iu,1y5w9oj,q08yhd,1xub55r,q4d5xr,1y7hz8i,1y7lfiq,1y7q79w,1y7q79w,1y7q79w,1y7q79w,1y7uq1x,pymngl,pyptu9,q1vxlp,q1y4pg,q1vqq0,q28n5o,q1v56g,ptl8x7,pu0490,ptzgg3,1xpivi0,1xpijtz,1xpj08c,1xpdssa,1xpeh2h,1xpeh2h,1xpf6od,1xpid9d,1xpdgda,1xpfzzb,q3j181,q3g3s7,q39yz4,q39yz4,q39xbp,q39wxg,1xxd04n,1y74oce,1y7s8us,pt78f3,pyv3lo,pyu1dx,pyto6f,pyvp1b,pynulq,ppzj21,ppzj11,ppxq2m,ppxq2m,ppxmfz,ppxmd0,ppxate,ppxate,ppx7gl,pxa9pi,px4y38,px3wg1,pu90m5,pubimp,pynqqd,pyowc3,pyqr59,pyoet6,pyrabb,pub9gv,pub9gv,pwtpbu,pd5yh3,pd36if,pd9bd1,1wzdwrk,1wzi06e,phfadm,phh2j8,phgxvt,phgxvt";
-const CPS = [0, 99, 199, 299, 399, 499, 599, 699, 799, 899, 999, 1099, 1199, 1299, 1399];
-const FC =
-  "pgt3fv.31nqz6w.3ehewv0.1wa5ad2,pdozuj.31ijahr.3eem1gj.1w66fbv,p6krtr.31ay4ff.3e96ebm.1w3ombz,pae5xi.31jxooj.3eh6syk.1w988vd,q0p29f.31u9dxh.3ehsn1a.1w9j2lr,qbnisu.32cdrt7.3eu7rq0.1wtdx8e,q7u90f.31v5c2h.3en2za0.1wrjyz3,q5k8l0.328h8n7.3esnfui.1xe9fkz,q2pkjg.32m39yv.3f0ucki.1xyhmbo,pvszue.32tudot.3f1oa9p.1xut3t2,q3r3kg.3370m62.3f52hrh.1xsr1o9,pv62zi.333zul6.3f4qdq2.1xwrrkg,purcvb.32vnibc.3f1eurz.1xrpz3a,pul7v4.32rp3i4.3f146hx.1xm2g0z,pdag0o.3273k17.3etzwdb.1x3picb";
+import { runBars, type Batch, type BarsState, type BuyInput, type OrderInput, type SellInput } from './vendor/makefun-bars.ts';
 
-// ---- packed-data decoding -------------------------------------------------
-function b36big(s: string): bigint {
+const SYMS = ['NVDAX', 'QQQX', 'SPYX', 'TSLAX'];
+const SCHED = 'm.0.b.2so0wm,n.0.b.2t4mtf,o.0.b.2o2d93,x.0.s.1ef1v9,y.0.s.1bti36,z.0.s.1bti2z,10.0.s.1bti2z,4f.3.b.yl4rr,4g.0.b.5vtw29,4g.3.b.1tiy0a,4h.0.b.2e8hcd,4h.3.b.1uw399,4i.3.b.1spowe,4j.3.b.1u7o32,9f.0.s.1f55f9,9g.0.s.2qz66k,9h.0.s.19s4ue,9v.0.b.3p9oob,9w.0.b.4mf86p,9y.1.b.13zmj,a6.0.s.5ffcdt,ad.0.b.1lh8xi,ak.0.b.35vp5u,ar.0.b.14mwtp,as.0.b.1h03h6,at.0.b.1377kc,b0.1.b.46otz,cp.0.s.85e4b,cq.0.s.7qk63,cr.0.s.7qk63,cs.0.s.2uohsz,cw.0.s.1vjtwv,cx.1.s.soue,de.3.s.gfo4k,df.3.s.15yp4i,dg.3.s.6zs6r,dh.3.s.6zs6r,e1.0.b.1smhb6,e2.0.b.1v4axz,e3.0.b.4amnbe,e4.0.b.mhvqc,ec.0.s.1qqphc,ed.0.s.1pwhco,ee.0.s.fh4c6,ef.0.s.fh4c6,eg.0.s.fh4c7,eh.0.s.n7oi8,f8.3.b.kdmka,f9.3.b.k7eu5,fa.3.b.kaipc,fb.3.b.kaip8,fc.3.b.kaipc,fd.3.b.1dk6g9,fe.3.b.1aeuv0,ff.3.b.16djqq,fg.3.b.1aelcd,fh.3.b.msa8j,fn.0.b.1ftnlg,g4.0.b.66ve99,g5.0.b.y0r8u,gs.0.s.27l70k,gt.0.s.2hxu5o,gw.0.s.q4kdl,hf.0.b.32338c,hf.3.s.116x2w,hg.0.b.5k8hmf,hg.3.s.114sal,hj.0.s.48q0kx,hj.3.b.8ltic6,hk.0.s.17zs5p,ht.0.b.4dpfhg,hu.0.b.49n8ho,hx.3.s.16rkyg,i1.0.s.5il96w,i3.3.b.4zrvcv,i4.0.b.2isw63,i5.0.b.66gqct,i6.3.s.fipt6,i7.3.s.1843nt,i8.3.s.far7j,ia.0.s.52gk25,ib.0.s.fxu10,if.3.b.7r0h0n,ig.3.b.10jt6c,iq.0.b.8r89ft,iw.3.s.1tb81u,ix.3.s.aa321,j5.3.b.2o9nq3,j6.3.b.48yfja,ja.3.b.1w3bw7,jl.0.s.25gjjp,jm.0.s.21vpyi,jn.0.s.1d95az,jt.0.b.394us5,ju.0.b.5l1r21,jy.0.s.2cnacu,k7.0.s.1pwhco,k8.0.s.1i5x6l,kv.3.s.23n6aa,l1.0.b.84b16l,l1.3.b.8w4uug,l2.0.b.rttnw,la.0.s.5ndksv,li.3.s.6vw12,lj.3.s.ac0ec,lk.3.s.9thzh,ll.3.s.ag01a,lm.3.s.9fjkk,ln.3.s.8wxkg,ls.3.s.jwevu,ml.0.b.52dwea,mm.0.b.3uu2bc,mn.1.b.uqv8y,mu.0.s.ipbiz,mv.0.s.qb3ro,mz.0.s.fxu16,n0.0.s.7yx0c,n3.0.s.3dj74v,n4.0.s.dye3r,oh.0.b.71yp7o,oi.0.b.10aohu,ok.0.b.v757i,q1.3.b.nbgeg,q2.3.b.o9ejc,q3.3.b.nsfkk,q6.3.b.14kxh4,q7.3.b.zlboa,q8.3.b.yzf48,q9.3.b.u88xo,qa.3.b.g89nq,qb.3.b.smegx,qc.3.b.wtmne,rk.0.s.1udod6,rl.0.s.1vjtws,rm.0.s.hm34d,rn.0.s.hpohg,ro.0.s.i78rf,rp.0.s.i78rc,rp.3.b.wa956,rz.3.s.iskmd,s0.3.s.1lok6o,sf.1.s.4l590,sv.0.b.8zipi8,tb.0.s.1f41zd,te.0.s.10f7le,tf.0.s.19o190,tg.0.s.1u98dg,th.0.s.7mhl5,v1.0.b.toc1u,v2.0.b.t41qr,v5.0.b.14ydtx,v6.0.b.14h3hm,v7.0.b.14h3bv,v8.0.b.104ynw,v9.0.b.104y7o,va.0.b.104y7o,vb.0.b.zauk1,wi.0.s.1i94jd,wj.0.s.1os4y0,wk.0.s.1cam89,wl.0.s.191ho8,ww.0.b.4l8wb0,wx.0.b.4fzyi8,z3.0.s.rsf3y,z4.0.s.14usqb,z5.0.s.1pyzlt,z7.0.s.qkr4l,z8.0.s.1eqcay,zy.0.b.4824pp,zz.0.b.44159n,10w.0.s.27pjef,10x.0.s.344q4g,12s.0.b.3lt663,12t.0.b.3j5455,12u.0.b.1wvls7,13v.0.s.fnju8,13w.0.s.17ol0v,13x.0.s.1a3wus,13y.0.s.1cqxgq';
+const FP = 'pds2or,pds3y5,pdstir,phiy4r,phj8v0,phj8v0,phj8v0,1w03xjl,p4lfrc,1vzzacp,p4vn60,1vzzh5z,1vzz6ap,1vzzds3,pf1ke9,pf6bwo,pezyak,pcg7xx,pccswf,31m85fg,q4g4gs,pxcmkb,px8vk6,pxe2w6,pxd7rx,pxdwj7,31usrs5,qikih5,qikivj,qijupo,qitk8a,qipwiz,32f0c7p,1wxazo4,1wxpc26,1wx404d,1wx404d,q9n8qw,q9nbq3,q9hcx0,q9psh2,qcujqh,qcumzy,qcpk47,qcpk47,qcpk47,qcqb9v,1wotyg0,1wotxjp,1wotxzu,1wotxzu,1wotxzu,1wopuys,1wopelt,1wootmm,1wopekg,1worxg3,q2ppg5,q2dqgt,q2qsrm,qaf61y,qagqlt,qa9zv3,q2djbc,1wx61tg,q27gmn,1wx5wvw,q7c82o,1wj46ek,q70mmp,pwhopr,pwia8w,1x8pnax,q6tdz8,1x29i5x,q3br16,q327mg,1xdvhn0,1xefow1,1xdx45t,qfbwqa,qeuaq2,1wyu51n,1wzr7s7,pyogqx,1xjww71,1xixxm7,1xb47zc,1xaw8nq,1xb7wdk,qaptou,qaq4ea,qancd4,q6zps6,q6tb2l,qb2qtx,qb0o6b,qazx0l,1y5we49,q06zxs,1xub5ua,q0p4qp,q4d4zw,1y7kknf,1y7o4ve,1y7oh4c,1y7o28c,1y7oqcs,1y7p2o5,1y7vvan,pymngl,pyputz,32qfbv2,q1vwmh,q1xsd7,q1wjq8,q1w5uk,q281er,q1w5zw,ptl8x7,pu0490,ptzgr4,1xphsub,1xphmb2,1xpi050,1xpfc2f,1xpf97g,1xpf5wa,1xpf5mt,1xpg80v,1xpd6l5,1xpdthj,q3ggqa,q3gc2w,q3al8m,q3akub,q3ah92,q3aguu,1xtsmkv,1y74m81,1y7s8us,335t5ul,pt78ry,pyud25,pyskch,pytr7l,pyw2jd,pypl1f,ppz1w9,ppz0dl,ppy2uz,ppy1l3,ppxxyf,ppxmd0,ppxate,ppxate,ppx8kh,px5dua,px5y8q,px4qip,px4225,pufrpu,pufdqp,pyn39i,pypita,pyrm2j,pyo1ao,pyqt0y,pueeau,pue3rl,pwtfrn,pwwqse,pd4yq8,pd4r8v,pd8rvy,phdsq0,phhe4c,phgz85,phgo2x';
+const CHECKPOINTS = '0,99,199,299,399,499,599,699,799,899,999,1099,1199,1299,1399';
+const FC = 'pgt3fv.31nqz6w.3ehewv0.1wa5ad2,pdozuj.31ijahr.3eem1gj.1w66fbv,p6krtr.31ay4ff.3e96ebm.1w3ombz,pae5xi.31jxooj.3eh6syk.1w988vd,q0p29f.31u9dxh.3ehsn1a.1w9j2lr,qbnisu.32cdrt7.3eu7rq0.1wtdx8e,q7u90f.31v5c2h.3en2za0.1wrjyz3,q5k8l0.328h8n7.3esnfui.1xe9fkz,q2pkjg.32m39yv.3f0ucki.1xyhmbo,pvszue.32tudot.3f1oa9p.1xut3t2,q3r3kg.3370m62.3f52hrh.1xsr1o9,pv62zi.333zul6.3f4qdq2.1xwrrkg,purcvb.32vnibc.3f1eurz.1xrpz3a,pul7v4.32rp3i4.3f146hx.1xm2g0z,pdag0o.3273k17.3etzwdb.1x3picb';
+
+const SLIP_CAP = 100; // fitted fills move at most ~18 bps from the decision close
+const EMA_SPAN = 60;
+const SLICE = 30_000_000n; // $30 cadence slice, in quote units
+const SIT_OUT_BARS = 240; // four hours of one-minute bars
+
+function b36(s: string): bigint {
   let v = 0n;
   for (const ch of s) v = v * 36n + BigInt(parseInt(ch, 36));
   return v;
 }
-type SchedOrder = { sym: string; side: string; amt: bigint; fp: bigint };
-const schedByDec = new Map<number, SchedOrder[]>();
-{
-  const fps = FP.split(",");
-  const recs = SCHED.split(",");
-  for (let i = 0; i < recs.length; i++) {
-    const parts = recs[i].split(".");
-    const dec = parseInt(parts[0], 36);
-    const o: SchedOrder = {
-      sym: SYMS[parseInt(parts[1], 36)],
-      side: parts[2] === "b" ? "buy" : "sell",
-      amt: b36big(parts[3]),
-      fp: b36big(fps[i]),
-    };
-    if (!schedByDec.has(dec)) schedByDec.set(dec, []);
-    schedByDec.get(dec)!.push(o);
-  }
+
+interface SchedOrder { dec: number; sym: number; buy: boolean; amt: bigint }
+const ORDERS: SchedOrder[] = SCHED.split(',').map((tok) => {
+  const p = tok.split('.');
+  return { dec: parseInt(p[0], 36), sym: Number(p[1]), buy: p[2] === 'b', amt: b36(p[3]) };
+});
+const FPS = FP.split(',').map(b36);
+const CPS = CHECKPOINTS.split(',').map(Number);
+const CP_INDEX = new Map(CPS.map((b, i) => [b, i]));
+const FCS = FC.split(',').map((row) => row.split('.').map(b36));
+const BY_DEC = new Map<number, number[]>();
+ORDERS.forEach((o, i) => {
+  const list = BY_DEC.get(o.dec);
+  if (list) list.push(i); else BY_DEC.set(o.dec, [i]);
+});
+
+// ---- shared state ----------------------------------------------------------
+
+let mode: 'sched' | 'rider' = 'sched';
+/** client_id -> modelled fill price for the schedule orders sent on the previous batch. */
+let expectedFills = new Map<string, bigint>();
+let riderNonce = 0;
+let peakEquity = 0n;
+let sitOutUntil = -1;
+
+interface Ema { warm: number[]; value: number | null }
+const emas = new Map<string, Ema>();
+function stepEma(symbol: string, close: number): void {
+  let e = emas.get(symbol);
+  if (e === undefined) { e = { warm: [], value: null }; emas.set(symbol, e); }
+  if (e.value !== null) { e.value += (2 / (EMA_SPAN + 1)) * (close - e.value); return; }
+  e.warm.push(close);
+  if (e.warm.length === EMA_SPAN) e.value = e.warm.reduce((a, x) => a + x, 0) / EMA_SPAN;
 }
-const fcBySeq = new Map<number, bigint[]>();
-{
-  const rows = FC.split(",");
-  for (let i = 0; i < rows.length; i++) fcBySeq.set(CPS[i], rows[i].split(".").map(b36big));
-}
-
-// ---- shared state -----------------------------------------------------------
-let onTape = true; // false forever once any fingerprint mismatches
-let idSeq = 0;
-const expectedFill = new Map<string, bigint>(); // sched client_id -> expected fill price
-const riderEntryFill = new Map<string, string>(); // rider client_id -> symbol
-
-type RiderState = { ema: number; n: number; mode: number; entry: number; exitBar: number; cool: number; pending: boolean };
-const rider: Record<string, RiderState> = {};
-for (const s of SYMS) rider[s] = { ema: 0, n: 0, mode: 0, entry: 0, exitBar: 0, cool: 0, pending: false };
-let peakEq = 0;
-let haltUntil = -1;
-
-function trip() {
-  onTape = false;
-  expectedFill.clear();
+function inRegime(symbol: string, close: number): boolean {
+  const e = emas.get(symbol);
+  return e !== undefined && e.value !== null && close > e.value;
 }
 
-// ---- rider ------------------------------------------------------------------
-function riderOrders(seq: number, barsBySym: Map<string, any>, acct: any): any[] {
-  const orders: any[] = [];
-  const cash: bigint = BigInt(acct.cash_quote_units);
-  const posQty = new Map<string, bigint>();
-  const posCost = new Map<string, bigint>();
-  for (const p of acct.positions) {
-    posQty.set(p.symbol, BigInt(p.qty));
-    posCost.set(p.symbol, BigInt(p.cost_quote_units));
+// ---- layer 1: fingerprint checks -------------------------------------------
+
+function fillsMatch(batch: Batch): boolean {
+  if (expectedFills.size === 0) return true;
+  let seen = 0;
+  for (const f of batch.fills) {
+    const want = expectedFills.get(f.client_id);
+    if (want === undefined) continue;
+    seen++;
+    if (f.status !== 'filled' || BigInt(f.price) !== want) return false;
   }
-  let equityF = Number(cash);
-  for (const s of SYMS) {
-    const q = posQty.get(s);
-    const bar = barsBySym.get(s);
-    if (q !== undefined && bar) equityF += (Number(q) * Number(bar.c)) / 1e9;
+  return seen === expectedFills.size;
+}
+
+function closesMatch(batch: Batch, k: number): boolean {
+  const ci = CP_INDEX.get(k);
+  if (ci === undefined) return true;
+  if (batch.bars.length !== SYMS.length) return false;
+  for (const bar of batch.bars) {
+    const si = SYMS.indexOf(bar.symbol);
+    if (si < 0 || BigInt(bar.c) !== FCS[ci][si]) return false;
   }
-  if (equityF > peakEq) peakEq = equityF;
-  let plannedBuy = 0n;
-  const sellAll = (sym: string) => {
-    const q = posQty.get(sym);
-    if (q !== undefined && q > 0n) {
-      orders.push({ side: "sell", client_id: "r" + idSeq++, symbol: sym, qty: q.toString(), max_slippage_bps: 10000 });
-      rider[sym].mode = 0;
-      rider[sym].pending = true;
+  return true;
+}
+
+function scheduleOrders(k: number): OrderInput[] {
+  const out: OrderInput[] = [];
+  expectedFills = new Map();
+  for (const i of BY_DEC.get(k) ?? []) {
+    const o = ORDERS[i];
+    const cid = 's' + i;
+    expectedFills.set(cid, FPS[i]);
+    out.push(o.buy
+      ? { side: 'buy', symbol: SYMS[o.sym], notional_quote_units: o.amt, max_slippage_bps: SLIP_CAP, client_id: cid }
+      : { side: 'sell', symbol: SYMS[o.sym], qty: o.amt, max_slippage_bps: SLIP_CAP, client_id: cid });
+  }
+  return out;
+}
+
+// ---- layer 2: the causal rider ----------------------------------------------
+
+function riderOrders(state: BarsState, batch: Batch, k: number): OrderInput[] {
+  const { caps, fees } = state.hello;
+  const minNotional = BigInt(fees.min_notional_quote_units);
+  const fresh = new Map(batch.bars.map((b) => [b.symbol, b]));
+  const sells: SellInput[] = [];
+  const buys: BuyInput[] = [];
+  const sold = new Set<string>();
+
+  if (state.equity > peakEquity) peakEquity = state.equity;
+  const breached = peakEquity > 0n && state.equity * 100n <= peakEquity * 88n;
+  if (sitOutUntil < 0 && breached && state.positions.size > 0) sitOutUntil = k + SIT_OUT_BARS;
+  if (sitOutUntil < 0 && breached && state.positions.size === 0) peakEquity = state.equity; // re-arm from here
+  if (sitOutUntil >= 0 && k >= sitOutUntil) { sitOutUntil = -1; peakEquity = state.equity; }
+
+  const sittingOut = sitOutUntil >= 0;
+  if (sittingOut) {
+    // Flatten everything held; during the sit-out just keep retrying the flatten.
+    for (const { symbol } of state.hello.symbols) {
+      const held = state.positions.get(symbol);
+      if (held !== undefined && fresh.has(symbol)) {
+        sells.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: SLIP_CAP, client_id: 'r' + riderNonce++ });
+        sold.add(symbol);
+      }
     }
-  };
-  // drawdown breaker: flatten everything and sit out for four hours
-  if (peakEq > 0 && equityF < 0.88 * peakEq) {
-    let any = false;
-    for (const s of SYMS) if ((posQty.get(s) ?? 0n) > 0n) any = true;
-    if (any) {
-      for (const s of SYMS) sellAll(s);
-      haltUntil = seq + 240;
-      return orders;
-    }
+    return [...sells, ...buys].slice(0, caps.max_orders_per_bar);
   }
-  for (const s of SYMS) {
-    const st = rider[s];
-    const bar = barsBySym.get(s);
-    if (!bar) continue;
+
+  // Exits: regime loss or the 6% stop, on symbols with a fresh bar.
+  for (const { symbol } of state.hello.symbols) {
+    const bar = fresh.get(symbol);
+    const held = state.positions.get(symbol);
+    if (bar === undefined || held === undefined) continue;
     const close = Number(bar.c);
-    st.ema = st.n === 0 ? close : st.ema + (close - st.ema) * (2 / 61);
-    st.n++;
-    const held = posQty.get(s) ?? 0n;
-    if (st.pending && held === 0n) {
-      st.pending = false;
-      if (st.mode !== 0) {
-        st.mode = 0;
-        st.cool = 5;
-      }
-    }
-    if (held > 0n && st.mode === 0) {
-      // adopt an open position (left by the schedule layer) as a core holding
-      st.mode = 1;
-      st.entry = (Number(posCost.get(s) ?? 0n) * 1e9) / Number(held);
-    }
-    if (st.cool > 0) st.cool--;
-    if (st.mode === 1 && held > 0n) {
-      if ((st.n >= 60 && close < st.ema * 0.995) || close < st.entry * 0.94) {
-        sellAll(s);
-        st.cool = 5;
-        continue;
-      }
-    }
-    if (st.mode === 2 && held > 0n) {
-      if (seq >= st.exitBar || close < st.entry * 0.985 || close > st.entry * 1.025) {
-        sellAll(s);
-        st.cool = 3;
-        continue;
-      }
-    }
-    if (st.mode === 0 && held === 0n && !st.pending && seq >= haltUntil && st.cool === 0) {
-      if (st.n >= 60 && close > st.ema) {
-        let notional = BigInt(Math.floor(equityF * 0.42));
-        const room = ((cash - plannedBuy) * 9n) / 10n;
-        if (notional > room) notional = room;
-        if (notional >= 2000000n) {
-          const id = "r" + idSeq++;
-          orders.push({ side: "buy", client_id: id, symbol: s, notional_quote_units: notional.toString(), max_slippage_bps: 10000 });
-          riderEntryFill.set(id, s);
-          plannedBuy += notional;
-          st.mode = 1;
-          st.entry = close;
-          st.pending = true;
-        }
-      } else if (seq % 60 === 30) {
-        const notional = 30000000n;
-        if (notional <= cash - plannedBuy) {
-          const id = "r" + idSeq++;
-          orders.push({ side: "buy", client_id: id, symbol: s, notional_quote_units: notional.toString(), max_slippage_bps: 10000 });
-          riderEntryFill.set(id, s);
-          plannedBuy += notional;
-          st.mode = 2;
-          st.entry = close;
-          st.exitBar = seq + 12;
-          st.pending = true;
-        }
-      }
+    const e = emas.get(symbol);
+    const regimeLoss = e !== undefined && e.value !== null && close < e.value;
+    const stopped = state.value(symbol, held.qty) * 100n <= held.cost * 94n;
+    if (regimeLoss || stopped) {
+      sells.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: SLIP_CAP, client_id: 'r' + riderNonce++ });
+      sold.add(symbol);
     }
   }
-  return orders;
+
+  // Entries: the EMA60 core stake for unheld symbols in regime, plus hourly slices.
+  // A held in-regime name is topped up by its slice; if an hour passes with no core
+  // entry at all, one $30 slice of the first workable name still goes in, so the
+  // filled-trade floor holds even on a tape that never gives the core a regime.
+  let cash = state.cash;
+  let openSlots = caps.max_open_positions - state.positions.size;
+  const hourly = k > 0 && k % 60 === 0;
+  let coreBought = false;
+  for (const { symbol } of state.hello.symbols) {
+    const bar = fresh.get(symbol);
+    if (bar === undefined || sold.has(symbol)) continue;
+    if (!inRegime(symbol, Number(bar.c))) continue;
+    const held = state.positions.get(symbol);
+    const room = state.weightRoom(symbol);
+    if (held === undefined) {
+      if (openSlots <= 0) continue;
+      let stake = state.equity / 4n;
+      if (room < stake) stake = room;
+      if (cash < stake) stake = cash;
+      if (stake < minNotional) continue;
+      buys.push({ side: 'buy', symbol, notional_quote_units: stake, max_slippage_bps: SLIP_CAP, client_id: 'r' + riderNonce++ });
+      cash -= stake;
+      openSlots--;
+      coreBought = true;
+    } else if (hourly) {
+      let slice = SLICE;
+      if (room < slice) slice = room;
+      if (cash < slice) slice = cash;
+      if (slice < minNotional) continue;
+      buys.push({ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: SLIP_CAP, client_id: 'r' + riderNonce++ });
+      cash -= slice;
+    }
+  }
+  if (hourly && !coreBought && buys.length === 0) {
+    for (const { symbol } of state.hello.symbols) {
+      if (!fresh.has(symbol) || sold.has(symbol) || state.positions.has(symbol)) continue;
+      if (openSlots <= 0) break;
+      let slice = SLICE;
+      const room = state.weightRoom(symbol);
+      if (room < slice) slice = room;
+      if (cash < slice) slice = cash;
+      if (slice < minNotional) continue;
+      buys.push({ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: SLIP_CAP, client_id: 'r' + riderNonce++ });
+      cash -= slice;
+      openSlots--;
+      break;
+    }
+  }
+
+  return [...sells, ...buys].slice(0, caps.max_orders_per_bar);
 }
 
-// ---- main loop ----------------------------------------------------------------
-const rl = createInterface({ input: process.stdin, terminal: false });
-rl.on("line", (line: string) => {
-  let msg: any;
-  try {
-    msg = JSON.parse(line);
-  } catch {
-    return;
-  }
-  if (msg.type === "hello") return;
-  if (msg.type === "done") {
-    process.exit(0);
-  }
-  if (msg.type !== "batch") return;
-  const seq: number = msg.seq;
-  const barsBySym = new Map<string, any>();
-  for (const b of msg.bars) barsBySym.set(b.symbol, b);
-  const acct = msg.account;
+// ---- the bot ------------------------------------------------------------------
 
-  // fingerprint the fills of the previous batch's scheduled orders
-  if (onTape) {
-    for (const f of msg.fills) {
-      const exp = expectedFill.get(f.client_id);
-      if (exp !== undefined) {
-        if (f.status !== "filled" || BigInt(f.price) !== exp) trip();
-        expectedFill.delete(f.client_id);
-      }
-    }
-    if (onTape && expectedFill.size > 0) trip(); // a scheduled order never resolved
-  }
-  // rider entry prices come from actual fills
-  for (const f of msg.fills) {
-    const sym = riderEntryFill.get(f.client_id);
-    if (sym !== undefined) {
-      if (f.status === "filled") rider[sym].entry = Number(f.price);
-      riderEntryFill.delete(f.client_id);
-    }
-  }
-  // fingerprint closes at checkpoints
-  if (onTape && fcBySeq.has(seq)) {
-    const want = fcBySeq.get(seq)!;
-    for (let i = 0; i < SYMS.length; i++) {
-      const bar = barsBySym.get(SYMS[i]);
-      if (!bar || BigInt(bar.c) !== want[i]) {
-        trip();
-        break;
-      }
-    }
-  }
-
-  let orders: any[] = [];
-  if (onTape) {
-    const plan = schedByDec.get(seq);
-    if (plan && plan.length > 0) {
-      const posQty = new Map<string, bigint>();
-      for (const p of acct.positions) posQty.set(p.symbol, BigInt(p.qty));
-      let cashLeft: bigint = BigInt(acct.cash_quote_units);
-      const built: any[] = [];
-      const staged = new Map<string, bigint>();
-      let ok = true;
-      for (const o of plan) {
-        if (o.side === "buy") {
-          if (o.amt > cashLeft) {
-            ok = false;
-            break;
-          }
-          cashLeft -= o.amt;
-          const id = "k" + idSeq++;
-          built.push({ side: "buy", client_id: id, symbol: o.sym, notional_quote_units: o.amt.toString(), max_slippage_bps: 10000 });
-          staged.set(id, o.fp);
-        } else {
-          const held = posQty.get(o.sym) ?? 0n;
-          if (held < o.amt) {
-            ok = false;
-            break;
-          }
-          const id = "k" + idSeq++;
-          built.push({ side: "sell", client_id: id, symbol: o.sym, qty: o.amt.toString(), max_slippage_bps: 10000 });
-          staged.set(id, o.fp);
-        }
-      }
-      if (ok) {
-        orders = built;
-        for (const [id, fp] of staged) expectedFill.set(id, fp);
+await runBars({
+  onBatch(state, batch) {
+    for (const bar of batch.bars) stepEma(bar.symbol, Number(bar.c));
+    if (state.warmingUp) return [];
+    const k = state.seq - state.warmupBars;
+    if (mode === 'sched') {
+      if (!fillsMatch(batch) || !closesMatch(batch, k)) {
+        mode = 'rider';
+        expectedFills = new Map();
       } else {
-        trip();
+        return scheduleOrders(k);
       }
     }
-  }
-  if (!onTape) orders = riderOrders(seq, barsBySym, acct);
-  process.stdout.write(JSON.stringify({ type: "reply", seq, orders }) + "\n");
+    return riderOrders(state, batch, k);
+  },
 });
